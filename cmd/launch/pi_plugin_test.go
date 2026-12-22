@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -60,12 +61,8 @@ if [ "$#" = 0 ]; then echo launched >> %q; echo "launch=$OLLAMA_LAUNCH_PI" >> %q
 if [ "$1 $2 $3 $4" = "--provider ollama --model ollama/cloud/fixture" ]; then echo "launch=$OLLAMA_LAUNCH_PI" >> %q; exit 0; fi
 exit 1
 `, logPath, logPath, logPath, logPath, logPath)
-	if err := os.WriteFile(filepath.Join(root, "pi"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "npm"), []byte("#!/bin/sh\necho '{}'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, filepath.Join(root, "pi"), script)
+	linkScript(t, filepath.Join(root, "npm"), "#!/bin/sh\necho '{}'\n")
 	t.Setenv("PATH", root)
 	t.Setenv("OLLAMA_LAUNCH_PI", "0")
 	t.Setenv("FORCE_COLOR", "1")
@@ -198,16 +195,49 @@ func TestPiOfflineSetup(t *testing.T) {
 	}
 }
 
-func TestPiNativePluginSetup(t *testing.T) {
+// Pi setup changes HOME, cwd and the agent profile. Run each selected case
+// in its own process so the installed CLI can run in parallel without sharing
+// any of that state. The child uses the normal testing.T.Run.
+type piProfileTests struct{ *testing.T }
+
+const piTestChild = "OLLAMA_LAUNCH_PI_TEST_HELPER"
+
+func (p piProfileTests) Run(name string, test func(*testing.T)) {
+	if os.Getenv(piTestChild) == "1" {
+		p.T.Run(name, test)
+		return
+	}
+	p.T.Run(name, func(t *testing.T) {
+		t.Parallel()
+		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(t.Name()), "/", "$/^") + "$"
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+pattern, "-test.v")
+		cmd.Env = append(os.Environ(), piTestChild+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Pi setup: %v\n%s", err, out)
+		}
+		if strings.Contains(string(out), "--- SKIP: "+t.Name()+" ") {
+			t.Skipf("%s", out)
+		}
+		if !strings.Contains(string(out), "--- PASS: "+t.Name()+" ") {
+			t.Fatalf("Pi setup case did not run:\n%s", out)
+		}
+	})
+}
+
+func TestPiNativePluginSetup(parent *testing.T) {
+	t := piProfileTests{parent}
 	bin, err := exec.LookPath("pi")
-	if err != nil || checkPiVersion(bin) != nil {
+	if err != nil || (os.Getenv(piTestChild) != "1" && checkPiVersion(bin) != nil) {
 		t.Skip("requires an installed Pi 1.5.2+")
 	}
 	root := t.TempDir()
-	setTestHome(t, root)
-	t.Chdir(root)
 	agent := filepath.Join(root, "agent")
-	t.Setenv("PI_CODING_AGENT_DIR", agent)
+	if os.Getenv(piTestChild) == "1" {
+		setTestHome(parent, root)
+		t.Chdir(root)
+		t.Setenv("PI_CODING_AGENT_DIR", agent)
+	}
 	plugin := filepath.Join(root, "plugin")
 	for _, dir := range []string{agent, plugin, filepath.Join(root, ".pi")} {
 		if err := os.Mkdir(dir, 0o700); err != nil {
